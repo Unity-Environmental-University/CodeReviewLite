@@ -58,6 +58,19 @@ function require_valid_id(string $id): string {
 }
 function path_for(string $id): string { return DATA_DIR . '/' . require_valid_id($id) . '.json'; }
 function comments_path_for(string $id): string { return DATA_DIR . '/' . require_valid_id($id) . '-comments.json'; }
+// Hold this stream across the entire read/modify/write. The JSON files themselves
+// change inodes on rename, so all writers lock a separate, stable file.
+function lock_review(string $id) {
+  $path = path_for($id);
+  if (!is_file($path)) {
+    abort_with(404, 'Not found');
+  }
+  $lock = fopen($path . '.lock', 'c');
+  if (!$lock || !flock($lock, LOCK_EX)) {
+    abort_with(500, 'Failed to lock review');
+  }
+  return $lock;
+}
 function load_json(string $path, $default) {
   if (!file_exists($path)) {
     return $default;
@@ -88,12 +101,9 @@ function save_json_atomic(string $path, array $data): bool {
     return false;
   }
   $tmp = $path . '.tmp';
-  $fp = fopen($tmp, 'wb');
-  if (!$fp) {
+  if (file_put_contents($tmp, $encoded) !== strlen($encoded)) {
     return false;
   }
-  fwrite($fp, $encoded);
-  fclose($fp);
   return @rename($tmp, $path);
 }
 function h(?string $s): string { return htmlspecialchars($s ?? '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
@@ -377,6 +387,7 @@ function handle_comment(): void {
     abort_with(404, 'Not found');
   }
 
+  $lock = lock_review($id);
   $doc = load_json(path_for($id), null);
   if (!$doc) {
     abort_with(404, 'Not found');
@@ -406,9 +417,9 @@ function handle_comment(): void {
     abort_with(403, 'Name required');
   }
 
-  $comments = load_json(comments_path_for($id), []);
+  $comments = load_json(comments_path_for($id), null);
   if (!is_array($comments)) {
-    $comments = [];
+    abort_with(500, 'Failed to read existing comments');
   }
 
   $comments[] = [
@@ -428,6 +439,7 @@ function handle_comment(): void {
     abort_with(500, 'Failed to save comment');
   }
 
+  fclose($lock);
   redirect_self(['id' => $id], 'f' . $fileIndex . 'l' . $line);
 }
 
@@ -442,6 +454,7 @@ function handle_resolve(): void {
     abort_with(404, 'Not found');
   }
 
+  $lock = lock_review($id);
   $commentId = trim((string) post_param('cid', ''));
   if ($commentId !== '') {
     $comments = load_json(comments_path_for($id), []);
@@ -468,6 +481,7 @@ function handle_resolve(): void {
     }
   }
 
+  fclose($lock);
   redirect_self(['id' => $id]);
 }
 
@@ -479,8 +493,10 @@ function handle_delete(): void {
     if (!is_valid_id($id)) {
       abort_with(404, 'Not found');
     }
+    $lock = lock_review($id);
     @unlink(path_for($id));
     @unlink(comments_path_for($id));
+    fclose($lock);
   }
 
   redirect_self([]);
